@@ -2293,6 +2293,9 @@ type versionsList struct {
 	usingVersionAt bool      // set if we need to use versionAt
 	hidden         bool      // set to see hidden versions
 	lastKeySent    string    // last Key sent to the receiving function
+
+	heldVersions []types.ObjectVersion     // versions of the last key held back from the previous page
+	heldMarkers  []types.DeleteMarkerEntry // delete markers of the last key held back from the previous page
 }
 
 // Create a new Versions bucket lister
@@ -2398,6 +2401,29 @@ func mergeDeleteMarkers(oldVersions []types.ObjectVersion, deleteMarkers []types
 	return newVersions
 }
 
+// splitTrailingKey splits xs into the entries before the trailing run
+// of entries with key and that trailing run.
+func splitTrailingKey[T any](xs []T, key string, getKey func(*T) *string) (head, tail []T) {
+	i := len(xs)
+	for i > 0 && deref(getKey(&xs[i-1])) == key {
+		i--
+	}
+	return xs[:i], xs[i:]
+}
+
+// reverseWithinKeys reverses each run of entries with the same key in
+// place, leaving the order of the keys unchanged.
+func reverseWithinKeys[T any](xs []T, getKey func(*T) *string) {
+	for start := 0; start < len(xs); {
+		end := start + 1
+		for end < len(xs) && deref(getKey(&xs[end])) == deref(getKey(&xs[start])) {
+			end++
+		}
+		slices.Reverse(xs[start:end])
+		start = end
+	}
+}
+
 // List a bucket with versions
 func (ls *versionsList) List(ctx context.Context) (resp *s3.ListObjectsV2Output, versionIDs []*string, err error) {
 	respVersions, err := ls.f.c.ListObjectVersions(ctx, &ls.req)
@@ -2406,6 +2432,7 @@ func (ls *versionsList) List(ctx context.Context) (resp *s3.ListObjectsV2Output,
 	}
 
 	// Set up the request for next time
+	nextKey := deref(respVersions.NextKeyMarker) // copy as decoded in place below
 	ls.req.KeyMarker = respVersions.NextKeyMarker
 	ls.req.VersionIdMarker = respVersions.NextVersionIdMarker
 	if deref(respVersions.IsTruncated) && ls.req.KeyMarker == nil {
@@ -2426,10 +2453,19 @@ func (ls *versionsList) List(ctx context.Context) (resp *s3.ListObjectsV2Output,
 	setFrom_s3ListObjectsV2Output_s3ListObjectVersionsOutput(resp, respVersions)
 
 	// Some backends (e.g. Hitachi HCP) return versions oldest first instead
-	// of newest first. Reverse both lists so mergeDeleteMarkers works correctly.
+	// of newest first. A page may end part way through the versions of a
+	// key, so hold the last key back until the next page, then reverse the
+	// versions of each key so mergeDeleteMarkers and versionAt work.
 	if ls.f.opt.ListVersionsOldestFirst.Value {
-		slices.Reverse(respVersions.Versions)
-		slices.Reverse(respVersions.DeleteMarkers)
+		respVersions.Versions = slices.Concat(ls.heldVersions, respVersions.Versions)
+		respVersions.DeleteMarkers = slices.Concat(ls.heldMarkers, respVersions.DeleteMarkers)
+		ls.heldVersions, ls.heldMarkers = nil, nil
+		if deref(respVersions.IsTruncated) {
+			respVersions.Versions, ls.heldVersions = splitTrailingKey(respVersions.Versions, nextKey, func(v *types.ObjectVersion) *string { return v.Key })
+			respVersions.DeleteMarkers, ls.heldMarkers = splitTrailingKey(respVersions.DeleteMarkers, nextKey, func(v *types.DeleteMarkerEntry) *string { return v.Key })
+		}
+		reverseWithinKeys(respVersions.Versions, func(v *types.ObjectVersion) *string { return v.Key })
+		reverseWithinKeys(respVersions.DeleteMarkers, func(v *types.DeleteMarkerEntry) *string { return v.Key })
 	}
 
 	// Merge in delete Markers as types.ObjectVersion if we need them

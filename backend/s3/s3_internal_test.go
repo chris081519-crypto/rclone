@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path"
 	"slices"
 	"strings"
@@ -364,6 +365,142 @@ func TestVersionsListStorageClass(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, resp.Contents, 1)
 	assert.Equal(t, types.ObjectStorageClassDeepArchive, resp.Contents[0].StorageClass)
+}
+
+// TestVersionsListOldestFirst checks --s3-version-at against a server
+// which lists versions oldest first (like HCP) with every page size so
+// that the versions of a key are split across pages.
+func TestVersionsListOldestFirst(t *testing.T) {
+	type entry struct {
+		key, id  string
+		minute   int
+		isMarker bool
+	}
+	// Listing order of the server: keys ascending, oldest version first
+	entries := []entry{
+		{"a b.txt", "a1", 1, false},
+		{"a b.txt", "a2", 3, false},
+		{"a b.txt", "a3", 5, false},
+		{"b.txt", "b1", 1, false},
+		{"b.txt", "bdm", 3, true},
+		{"b.txt", "b2", 4, false},
+		{"c.txt", "c1", 2, false},
+		{"c.txt", "cdm", 4, true},
+		{"d.txt", "d1", 1, false},
+		{"sub/ä.txt", "e1", 2, false},
+		{"sub/ä.txt", "e2", 5, false},
+	}
+	base := fstest.Time("2026-12-01T07:00:00Z")
+	at := func(minute int) time.Time { return base.Add(time.Duration(minute) * time.Minute) }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		keyMarker, idMarker := q.Get("key-marker"), q.Get("version-id-marker")
+		encode := q.Get("encoding-type") == "url"
+		maxKeys := len(entries)
+		if s := q.Get("max-keys"); s != "" {
+			_, err := fmt.Sscan(s, &maxKeys)
+			require.NoError(t, err)
+		}
+		start := 0
+		if keyMarker != "" {
+			start = slices.IndexFunc(entries, func(e entry) bool { return e.key == keyMarker && e.id == idMarker }) + 1
+			require.NotZero(t, start, "unknown marker %q %q", keyMarker, idMarker)
+		}
+		end := min(start+maxKeys, len(entries))
+		escape := func(key string) string {
+			if encode {
+				return url.QueryEscape(key)
+			}
+			return key
+		}
+		var buf strings.Builder
+		buf.WriteString(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bucket</Name>`)
+		fmt.Fprintf(&buf, "<IsTruncated>%v</IsTruncated>", end < len(entries))
+		if end < len(entries) {
+			fmt.Fprintf(&buf, "<NextKeyMarker>%s</NextKeyMarker><NextVersionIdMarker>%s</NextVersionIdMarker>", escape(entries[end-1].key), entries[end-1].id)
+		}
+		for i, e := range entries[start:end] {
+			isLatest := start+i == len(entries)-1 || entries[start+i+1].key != e.key
+			fields := fmt.Sprintf("<Key>%s</Key><VersionId>%s</VersionId><IsLatest>%v</IsLatest><LastModified>%s</LastModified>",
+				escape(e.key), e.id, isLatest, at(e.minute).Format(time.RFC3339))
+			if e.isMarker {
+				fmt.Fprintf(&buf, "<DeleteMarker>%s</DeleteMarker>", fields)
+			} else {
+				fmt.Fprintf(&buf, "<Version>%s<Size>1</Size></Version>", fields)
+			}
+		}
+		buf.WriteString(`</ListVersionsResult>`)
+		_, _ = io.WriteString(w, buf.String())
+	}))
+	defer srv.Close()
+
+	f := &Fs{c: s3.New(s3.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(srv.URL),
+		UsePathStyle: true,
+		Credentials:  aws.AnonymousCredentials{},
+	})}
+	f.opt.ListVersionsOldestFirst = fs.Tristate{Valid: true, Value: true}
+
+	// listAll returns key => version ID for every page
+	listAll := func(t *testing.T, ls bucketLister, encode bool) map[string]string {
+		got := map[string]string{}
+		for range len(entries) + 1 {
+			resp, versionIDs, err := ls.List(context.Background())
+			require.NoError(t, err)
+			for i, obj := range resp.Contents {
+				key := deref(obj.Key)
+				if encode {
+					key, err = url.QueryUnescape(key)
+					require.NoError(t, err)
+				}
+				assert.NotContains(t, got, key, "key listed twice")
+				got[key] = deref(versionIDs[i])
+			}
+			if !deref(resp.IsTruncated) {
+				return got
+			}
+		}
+		t.Fatal("listing did not finish")
+		return nil
+	}
+
+	for _, encode := range []bool{false, true} {
+		for pageSize := 1; pageSize <= len(entries); pageSize++ {
+			for minute := 0; minute <= 6; minute++ {
+				t.Run(fmt.Sprintf("encode=%v,page=%d,minute=%d", encode, pageSize, minute), func(t *testing.T) {
+					// The newest entry of each key not after the time, dropping deleted keys
+					want := map[string]string{}
+					for _, e := range entries {
+						if e.minute > minute {
+							continue
+						}
+						if e.isMarker {
+							delete(want, e.key)
+						} else {
+							want[e.key] = e.id
+						}
+					}
+					ls := f.newVersionsList(&s3.ListObjectsV2Input{Bucket: aws.String("bucket"), MaxKeys: aws.Int32(int32(pageSize))}, false, at(minute))
+					ls.URLEncodeListings(encode)
+					assert.Equal(t, want, listAll(t, ls, encode))
+				})
+			}
+			t.Run(fmt.Sprintf("encode=%v,page=%d,hidden", encode, pageSize), func(t *testing.T) {
+				ls := f.newVersionsList(&s3.ListObjectsV2Input{Bucket: aws.String("bucket"), MaxKeys: aws.Int32(int32(pageSize))}, true, time.Time{})
+				ls.URLEncodeListings(encode)
+				var want, got []string
+				for _, e := range entries {
+					want = append(want, e.id)
+				}
+				for _, id := range listAll(t, ls, encode) {
+					got = append(got, id)
+				}
+				assert.ElementsMatch(t, want, got)
+			})
+		}
+	}
 }
 
 func TestRemoveAWSChunked(t *testing.T) {
